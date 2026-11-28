@@ -69,7 +69,7 @@ loop:
 			log.Warn("Unexpected index table file", "name", name)
 			tf.deleteFile(name)
 		case fnTable:
-			reader, err := newTableReader(params, tf, params.tableName(id))
+			reader, err := newTableReader(params, tf, id)
 			if err != nil {
 				log.Error("Invalid index table file", "name", params.tableName(id), "error", err)
 				tf.deleteFile(name)
@@ -240,7 +240,7 @@ func (ts *tableStorage) finalizeTableWriter(id tableID) error {
 	//fmt.Println("+++ delete tw 2", id)
 	ts.partial.remove(id)
 	//fmt.Println("+++ delete partial 2", id)
-	tr, err := newTableReader(ts.params, ts.tf, ts.params.tableName(id))
+	tr, err := newTableReader(ts.params, ts.tf, id)
 	if err != nil {
 		return err
 	}

@@ -595,7 +595,8 @@ type subtreePos struct {
 	index uint64
 }
 
-func newTableReader(p *Params, tf *tableFiles, name string) (*TableReader, error) {
+func newTableReader(p *Params, tf *tableFiles, id tableID) (*TableReader, error) {
+	name := p.tableName(id)
 	ioReader, fileSize, err := tf.getReaderAt(name)
 	if err != nil {
 		fmt.Println("newTableReader err 1", name, fileSize, err)

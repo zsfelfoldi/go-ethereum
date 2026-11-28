@@ -119,7 +119,7 @@ func testTableRW(t *testing.T, blockCount uint64, maxFileSize int64) {
 			if err != nil {
 				t.Fatalf("Error during newTableFiles: %v", err)
 			}
-			tw, err = newTableWriter(DefaultParams, files, tableID{level: 1}, true, uint64(len(ies)), false)
+			tw, err = newTableWriter(DefaultParams, files, tableID{level: 1}, true, uint64(len(ies)))
 			if err != nil {
 				t.Fatalf("Error during newTableWriter: %v", err)
 			}
@@ -138,7 +138,7 @@ func testTableRW(t *testing.T, blockCount uint64, maxFileSize int64) {
 	if tw.getPhase() != wpFinalized {
 		t.Fatalf("Invalid table writer phase after finalization (expected %d, got %d)", wpFinalized, tw.getPhase())
 	}
-	tr, err := newTableReader(DefaultParams, files, "test_table")
+	tr, err := newTableReader(DefaultParams, files, tableID{level: 1})
 	if err != nil {
 		t.Fatalf("Error during newTableReader: %v", err)
 	}
@@ -153,18 +153,18 @@ func testTableRW(t *testing.T, blockCount uint64, maxFileSize int64) {
 				Value:     testValue(blockNumber, txIndex, logIndex, entryType),
 			},
 		}
-		pos, _, err := tr.SeekEntry(target)
+		pos, _, err := tr.SeekEntry(target, false)
 		if err != nil {
 			t.Fatalf("Error during tableReader.SeekEntry: %v", err)
 		}
-		ie, err := tr.GetEntry(pos)
+		ie, err := tr.GetEntry(pos, false)
 		if err != nil {
 			t.Fatalf("Error during tableReader.GetEntry: %v", err)
 		}
 		if ie.BlockNumber != blockNumber || ie.TxIndex != txIndex || ie.LogIndex != logIndex {
 			t.Fatalf("Could not find entry position by type/value (expected: %d %d %d, got: %d %d %d)", blockNumber, txIndex, logIndex, ie.BlockNumber, ie.TxIndex, ie.LogIndex)
 		}
-		_, found, err := tr.SeekEntry(ie)
+		_, found, err := tr.SeekEntry(ie, false)
 		if err != nil {
 			t.Fatalf("Error during tableReader.SeekEntry: %v", err)
 		}
