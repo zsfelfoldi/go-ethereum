@@ -51,7 +51,7 @@ func TestMatcherProcess(t *testing.T) {
 
 func testMatcherProcess(t *testing.T, reverse, limited bool) {
 	blockCount := uint64(1024)
-	desc := fmt.Sprintf("[reverse %v, limited %v, minTopicCount %d]", reverse, limited)
+	desc := fmt.Sprintf("[reverse %v, limited %v]", reverse, limited)
 	ts := newTestScheduler(t, desc, blockCount, blockCount, 64, reverse)
 	positions, logs := ts.getMatches(0, blockCount-1)
 	matcher := &testMatcher{pos: positions}
@@ -73,7 +73,7 @@ func testMatcherProcess(t *testing.T, reverse, limited bool) {
 	}
 	instance := matcher.newInstance(context.Background(), &directionalReader{reader: ts.readers[0], reverse: reverse}, nil, first, last)
 	session := newSession(context.Background(), nil, common.Hash{}, maxResults, reverse)
-	mp := newMatcherProcess(ts, instance, session, ts.readers[0], 0, blockCount-1)
+	mp := newMatcherProcess(ts, ts, instance, session, ts.readers[0], 0, blockCount-1)
 	mp.testRegisterHook = ts.registerHook
 	go ts.run()
 	mp.run()
@@ -81,22 +81,15 @@ func testMatcherProcess(t *testing.T, reverse, limited bool) {
 	if !limited && len(mp.positions) != len(positions) {
 		ts.t.Fatalf("%s: invalid number of returned positions for unlimited search (expected %d, got %d)", ts.desc, len(positions), len(mp.positions))
 	}
-	var validCount int
+	if len(mp.positions) > maxResults {
+		ts.t.Fatalf("%s: too many matching positions returned (maxResults %d, got %d)", ts.desc, maxResults, len(mp.positions))
+	}
 	for i, pos := range mp.positions {
-		if validCount == maxResults {
-			if i+maxIncompleteResults < len(mp.positions) {
-				ts.t.Fatalf("%s: too many extra positions returned after maxResults (expected between %d and %d, got %d)", ts.desc, i, i+maxIncompleteResults-1, len(mp.positions))
-			}
-			break
-		}
 		if pos != positions[i] {
 			ts.t.Fatalf("%s: invalid position #%d (expected max %v, got %v)", ts.desc, i, positions[i], pos)
 		}
 		if !ts.isMatch(logs[i]) {
 			ts.t.Fatalf("%s: non-matching log returned", ts.desc)
-		}
-		if ts.isValidMatch(logs[i]) {
-			validCount++
 		}
 	}
 }
@@ -122,15 +115,9 @@ func (tm *testMatcher) newInstance(ctx context.Context, reader *directionalReade
 }
 
 type testMatcherInstance struct {
-	reader        *directionalReader
-	pos           []logindex.IndexPosition
-	blockRequests []testBlockRequest
-	returnCh      chan struct{}
-}
-
-type testBlockRequest struct {
-	number uint64
-	fn     logindex.DeliverBlockFn
+	reader   *directionalReader
+	pos      []logindex.IndexPosition
+	returnCh chan struct{}
 }
 
 func (tmi *testMatcherInstance) next() (*logindex.IndexPosition, logicNodeID, error) {
@@ -176,7 +163,7 @@ type testScheduler struct {
 	lock         sync.Mutex
 	matchDensity int
 	reverse      bool
-	processes    map[*matcherProcess]*testProcessState
+	processes    map[*matcherProcess]int
 	blocks       []*types.Block
 	receipts     []types.Receipts
 	readers      []*logindex.TableReader
@@ -190,7 +177,7 @@ func newTestScheduler(t *testing.T, desc string, blockCount, tableSize uint64, m
 		desc:         desc,
 		matchDensity: matchDensity,
 		reverse:      reverse,
-		processes:    make(map[*matcherProcess]*testProcessState),
+		processes:    make(map[*matcherProcess]int),
 		registerCh:   make(chan *matcherProcess),
 		stopCh:       make(chan struct{}),
 	}
@@ -229,6 +216,11 @@ func newTestScheduler(t *testing.T, desc string, blockCount, tableSize uint64, m
 	}
 	return ts
 }
+
+func (ts *testScheduler) HeadNumber() uint64                       { return uint64(len(ts.blocks) - 1) }
+func (ts *testScheduler) Header(number uint64) *types.Header       { return ts.blocks[number].Header() }
+func (ts *testScheduler) Body(number uint64) *types.Body           { return ts.blocks[number].Body() }
+func (ts *testScheduler) RawReceipts(number uint64) types.Receipts { return ts.receipts[number] }
 
 func (ts *testScheduler) isMatch(log *types.Log) bool {
 	return int(log.Address[0]) < ts.matchDensity
@@ -274,22 +266,8 @@ func (ts *testScheduler) GetRangeReaders(refBlockHash common.Hash, readerRange c
 	return res
 }
 
-func (ts *testScheduler) RequestBlock(refBlockHash common.Hash, blockNumber uint64, deliverFn logindex.DeliverBlockFn) {
-	ts.lock.Lock()
-	defer ts.lock.Unlock()
-
-	for mp := range ts.processes {
-		if blockNumber >= min(mp.firstBlock, mp.lastBlock) && blockNumber <= max(mp.firstBlock, mp.lastBlock) {
-			tmi := mp.matcher.(*testMatcherInstance)
-			tmi.blockRequests = append(tmi.blockRequests, testBlockRequest{number: blockNumber, fn: deliverFn})
-			return
-		}
-	}
-	deliverFn(logindex.uint64{Number: blockNumber, NeedBody: true, NeedReceipts: true}, nil, nil, nil)
-}
-
 func (ts *testScheduler) registerHook(mp *matcherProcess) {
-	mp.testHook = make(chan int)
+	mp.testHook = make(chan struct{})
 	ts.registerCh <- mp
 }
 
@@ -302,29 +280,14 @@ func (ts *testScheduler) returnMatcher(mp *matcherProcess) {
 	}
 }
 
-func (ts *testScheduler) deliverBlockTo(mp *matcherProcess) {
-	tmi := mp.matcher.(*testMatcherInstance)
-	if len(tmi.blockRequests) == 0 {
-		ts.t.Fatalf("%s: no block requests waiting for delivery", ts.desc)
-	}
-	req := tmi.blockRequests[0]
-	tmi.blockRequests = tmi.blockRequests[1:]
-	req.fn(logindex.uint64{Number: req.number, NeedBody: true, NeedReceipts: true}, ts.blocks[req.number].Header(), ts.blocks[req.number].Body(), ts.receipts[req.number])
-}
-
-type testProcessState struct {
-	waitingFor int
-	priority   [2]int
-}
-
 func (ts *testScheduler) run() {
 	for {
 		select {
 		case mp := <-ts.registerCh:
-			waitingFor, ok := <-mp.testHook
+			_, ok := <-mp.testHook
 			if ok {
 				ts.lock.Lock()
-				ts.processes[mp] = &testProcessState{waitingFor: waitingFor, priority: [2]int{rand.Intn(1000000), rand.Intn(1000000)}}
+				ts.processes[mp] = rand.Intn(1000000)
 				ts.lock.Unlock()
 			}
 		case <-ts.stopCh:
@@ -332,30 +295,20 @@ func (ts *testScheduler) run() {
 		default:
 		}
 		ts.lock.Lock()
-		var (
-			bestMp    *matcherProcess
-			bestState *testProcessState
-		)
+		var bestMp *matcherProcess
 		bestPri := 1000000
-		for mp, state := range ts.processes {
-			if pri := state.priority[state.waitingFor]; pri < bestPri {
-				bestMp, bestState, bestPri = mp, state, pri
+		for mp, pri := range ts.processes {
+			if pri < bestPri {
+				bestMp, bestPri = mp, pri
 			}
 		}
 		ts.lock.Unlock()
 		if bestMp != nil {
-			switch bestState.waitingFor {
-			case testWaitMatcher:
-				ts.returnMatcher(bestMp)
-			case testWaitDeliver:
-				ts.deliverBlockTo(bestMp)
-			default:
-				panic(nil)
-			}
-			waitingFor, ok := <-bestMp.testHook
+			ts.returnMatcher(bestMp)
+			_, ok := <-bestMp.testHook
 			ts.lock.Lock()
 			if ok {
-				bestState.waitingFor = waitingFor
+				ts.processes[bestMp] = min(max(bestPri+rand.Intn(100000), 50000)-50000, 1000000)
 			} else {
 				delete(ts.processes, bestMp)
 			}

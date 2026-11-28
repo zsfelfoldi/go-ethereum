@@ -75,13 +75,8 @@ type matcherProcess struct {
 	cumulativeResults uint64 // set by control thread; MSB is "suspend now" flag
 
 	testRegisterHook func(*matcherProcess)
-	testHook         chan int
+	testHook         chan struct{}
 }
-
-const (
-	testWaitMatcher = iota // to be sent to testHook
-	testWaitDeliver
-)
 
 func newMatcherProcess(
 	logIndex logIndex,
@@ -126,7 +121,7 @@ func (mp *matcherProcess) run() {
 	for !mp.finished {
 		//fmt.Println(" mp.matcher.next()")
 		if mp.testHook != nil {
-			mp.testHook <- testWaitMatcher
+			mp.testHook <- struct{}{}
 		}
 		pos, node, err := mp.matcher.next()
 		if err != nil {
@@ -148,7 +143,7 @@ func (mp *matcherProcess) run() {
 			}
 			//fmt.Println(" mp.matcher.advance(nil)")
 			if mp.testHook != nil {
-				mp.testHook <- testWaitMatcher
+				mp.testHook <- struct{}{}
 			}
 			if err := mp.matcher.advance(nil); err != nil {
 				//fmt.Println("matcherProcess", mp.firstBlock, mp.lastBlock, "error (advance)", err)
