@@ -136,7 +136,7 @@ func NewIndexer(params *Params, config Config, path string) *Indexer {
 	}
 	ix.mergeControl = newMergeControl(
 		maxMergeThreads,
-		storage,
+		storage.tables,
 		ix.files.getMemFileTotal,
 		ix.getChainRange,
 		storage.deleteTable,

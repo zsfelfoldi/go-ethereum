@@ -27,7 +27,7 @@ import (
 type mergeControl struct {
 	threadCount       int
 	params            *Params
-	storage           *tableStorage
+	getTables         func() (tableSet, tableSet, bool)
 	getMemFileTotal   func() uint64
 	getChainRange     func() (uint64, uint64, uint64)
 	deleteTable       func(id tableID) error
@@ -46,7 +46,7 @@ type mergeControl struct {
 
 func newMergeControl(
 	threadCount int,
-	storage *tableStorage,
+	getTables func() (tableSet, tableSet, bool),
 	getMemFileTotal func() uint64,
 	getChainRange func() (uint64, uint64, uint64),
 	deleteTable func(id tableID) error,
@@ -56,7 +56,7 @@ func newMergeControl(
 	mc := &mergeControl{
 		threadCount:       threadCount,
 		params:            storage.params,
-		storage:           storage,
+		getTables:         getTables,
 		getMemFileTotal:   getMemFileTotal,
 		getChainRange:     getChainRange,
 		deleteTable:       deleteTable,
@@ -143,7 +143,7 @@ func (mt *mergeThread) suspend(active bool) {
 }
 
 func (mc *mergeControl) update() {
-	completeSet, partialSet, initPhase := mc.storage.tables()
+	completeSet, partialSet, initPhase := mc.getTables()
 	if initPhase {
 		panic("merge control loop started before tableStorage initialized")
 	}
