@@ -62,36 +62,15 @@ type Config struct {
 }
 
 type Params struct {
-	tableLevels                []tableLevel //TODO config?
-	protocolLevels             []protocolLevel
+	tableLevels                []uint64
 	fileStorageThresholdHeight uint
 	topLevelMinUnique          uint
 }
 
 var DefaultParams = &Params{
-	tableLevels: []tableLevel{
-		{blockCount: 0x1},
-		//	{blockCount: 0x4},
-		{blockCount: 0x10},
-		//	{blockCount: 0x40},
-		{blockCount: 0x100},
-		//	{blockCount: 0x400},
-		{blockCount: 0x1000},
-		//	{blockCount: 0x4000},
-		{blockCount: 0x10000},
-		//	{blockCount: 0x40000},
-		{blockCount: 0x100000},
-		{blockCount: 0x400000, leanStorage: true},
-	},
-	protocolLevels: []protocolLevel{
-		{tailAge: 5, headAge: 0},
-		{tailAge: 20, headAge: 0},
-		{tailAge: 80, headAge: 1},
-		{tailAge: 320, headAge: 4},
-		{tailAge: 8192, headAge: 16},
-	},
+	tableLevels:                []uint64{0x1, 0x10, 0x100, 0x1000, 0x10000, 0x100000, 0x400000},
 	fileStorageThresholdHeight: 12,
-	topLevelMinUnique:          3, //TODO
+	topLevelMinUnique:          3, //TODO config
 }
 
 type Indexer struct {
@@ -135,6 +114,7 @@ func NewIndexer(params *Params, config Config, path string) *Indexer {
 		requestedInitBlock: math.MaxUint64,
 	}
 	ix.mergeControl = newMergeControl(
+		params,
 		maxMergeThreads,
 		storage.tables,
 		ix.files.getMemFileTotal,

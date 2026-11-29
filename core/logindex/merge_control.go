@@ -18,6 +18,7 @@ package logindex
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -42,9 +43,12 @@ type mergeControl struct {
 	stoppedTaskCh       chan stoppedTask
 	triggerCh           chan struct{}
 	mergeWg             sync.WaitGroup
+
+	testFinishedHook chan struct{} // closed and removed when no further operations are needed
 }
 
 func newMergeControl(
+	params *Params,
 	threadCount int,
 	getTables func() (tableSet, tableSet, bool),
 	getMemFileTotal func() uint64,
@@ -55,7 +59,7 @@ func newMergeControl(
 ) *mergeControl {
 	mc := &mergeControl{
 		threadCount:       threadCount,
-		params:            storage.params,
+		params:            params,
 		getTables:         getTables,
 		getMemFileTotal:   getMemFileTotal,
 		getChainRange:     getChainRange,
@@ -157,6 +161,10 @@ func (mc *mergeControl) update() {
 	// determine priority of available operations
 	targetSet := mc.makeTargetSet(completeSet)
 	tableOps, requiredBlockTables := mc.params.nextTableOperations(completeSet, partialSet, targetSet, mc.lowLevelThreadCount, mc.threadCount)
+	if mc.testFinishedHook != nil && len(tableOps) == 0 && requiredBlockTables.Count() == 0 {
+		close(mc.testFinishedHook)
+		mc.testFinishedHook = nil
+	}
 	//fmt.Println("updateTableOperations   complete", completeSet.count(), "partial", partialSet.count(), "target", targetSet.count())
 	suspendRequests := (memFileTotal >= memFileSuspendThreshold || tableCountTotal >= tableCountSuspendThreshold) && len(tableOps) != 0
 	if !suspendRequests {
@@ -215,20 +223,7 @@ func (mc *mergeControl) makeTargetSet(complete tableSet) tableSet {
 	if headBlock == 0 {
 		return mc.params.newTableSet()
 	}
-	rangeStart := tailBlock
-	maxDelay := mc.params.tableLevels[len(mc.params.protocolLevels)-1].blockCount // highest in-protocol table size
-	rangeEnd := max(rangeStart+maxDelay, finalBlock+maxDelay, headBlock) - maxDelay
-	//fmt.Println("makeTargetSet  headBlock", headBlock, "rangeStart", rangeStart, "rangeEnd", rangeEnd)
-	target := mc.params.rangeTarget(complete, common.SingleRangeSet[uint64](common.NewRange[uint64](rangeStart, rangeEnd+1-rangeStart)))
-	//fmt.Println(" rangeTarget", target)
-	for i, pl := range mc.params.protocolLevels {
-		first := (max(headBlock, pl.tailAge) - pl.tailAge) / mc.params.tableLevels[i].blockCount
-		afterLast := (max(headBlock+1, pl.headAge) - pl.headAge) / mc.params.tableLevels[i].blockCount
-		//fmt.Println(" protocolLevel", i, first, afterLast)
-		target[i] = target[i].Union(common.SingleRangeSet[uint64](common.NewRange[uint64](first, afterLast-first)))
-	}
-	//fmt.Println(" finalTarget", target)
-	return target
+	return mc.params.rangeTarget(complete, headBlock, tailBlock, finalBlock)
 }
 
 func (mc *mergeControl) trigger() {
@@ -336,15 +331,6 @@ func (mc *mergeControl) threadLoop(threadIndex int) {
 
 type tableSet []common.RangeSet[uint64]
 
-type tableLevel struct {
-	blockCount  uint64
-	leanStorage bool //TODO
-}
-
-type protocolLevel struct {
-	tailAge, headAge uint64
-}
-
 type tableID struct {
 	level int
 	index uint64
@@ -383,17 +369,29 @@ func (ts tableSet) count() uint64 {
 	return count
 }
 
+func (ts tableSet) equals(ts2 tableSet) bool {
+	if len(ts) != len(ts2) {
+		return false
+	}
+	for i, row := range ts {
+		if !slices.Equal(row, ts2[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *Params) blockRange(id tableID) common.Range[uint64] {
-	return common.NewRange[uint64](p.tableLevels[id.level].blockCount*id.index, p.tableLevels[id.level].blockCount)
+	return common.NewRange[uint64](p.tableLevels[id.level]*id.index, p.tableLevels[id.level])
 }
 
 func (p *Params) rangeID(r common.Range[uint64]) (tableID, bool) {
 	for i, tl := range p.tableLevels {
-		if tl.blockCount == r.Count() {
-			if r.First()%tl.blockCount != 0 {
+		if tl == r.Count() {
+			if r.First()%tl != 0 {
 				return tableID{}, false
 			}
-			return tableID{level: i, index: r.First() / tl.blockCount}, true
+			return tableID{level: i, index: r.First() / tl}, true
 		}
 	}
 	return tableID{}, false
@@ -524,7 +522,7 @@ func (p *Params) nextTableOperations(complete, partial, target tableSet, lowLeve
 }
 
 // TODO partial helyett vmi jobb nev
-func shiftRangeSetLevel(rs common.RangeSet[uint64], from, to tableLevel, partial bool) (result common.RangeSet[uint64]) {
+func shiftRangeSetLevel(rs common.RangeSet[uint64], from, to uint64, partial bool) (result common.RangeSet[uint64]) {
 	for _, r := range rs {
 		rr := shiftRangeLevel(r, from, to, partial)
 		if !rr.IsEmpty() {
@@ -534,30 +532,34 @@ func shiftRangeSetLevel(rs common.RangeSet[uint64], from, to tableLevel, partial
 	return result
 }
 
-func shiftRangeLevel(r common.Range[uint64], from, to tableLevel, partial bool) common.Range[uint64] {
-	first := r.First() * from.blockCount
+func shiftRangeLevel(r common.Range[uint64], from, to uint64, partial bool) common.Range[uint64] {
+	first := r.First() * from
 	if !partial {
-		first += to.blockCount - 1
+		first += to - 1
 	}
-	first /= to.blockCount
-	afterLast := r.AfterLast() * from.blockCount
+	first /= to
+	afterLast := r.AfterLast() * from
 	if partial {
-		afterLast += to.blockCount - 1
+		afterLast += to - 1
 	}
-	afterLast /= to.blockCount
+	afterLast /= to
 	if afterLast <= first {
 		return common.Range[uint64]{}
 	}
 	return common.NewRange[uint64](first, afterLast-first)
 }
 
-func (p *Params) rangeTarget(avail tableSet, blockRange common.RangeSet[uint64]) tableSet {
+func (p *Params) rangeTarget(avail tableSet, headBlock, tailBlock, finalBlock uint64) tableSet {
 	target := p.newTableSet()
+	var coveredRange common.RangeSet[uint64]
 	for i := len(p.tableLevels) - 1; i >= 0; i-- {
+		mergeAfter := p.tableLevels[i] / 4
+		rangeEnd := max(tailBlock, finalBlock+1, max(headBlock+1, mergeAfter)-mergeAfter)
+		blockRange := common.SingleRangeSet(common.NewRange[uint64](tailBlock, rangeEnd-tailBlock)).Difference(coveredRange)
 		fullTables := shiftRangeSetLevel(blockRange, p.tableLevels[0], p.tableLevels[i], false)
 		partialTables := shiftRangeSetLevel(blockRange, p.tableLevels[0], p.tableLevels[i], true)
 		target[i] = fullTables.Union(partialTables.Intersection(avail[i]))
-		blockRange = blockRange.Difference(shiftRangeSetLevel(target[i], p.tableLevels[i], p.tableLevels[0], false))
+		coveredRange = coveredRange.Union(shiftRangeSetLevel(target[i], p.tableLevels[i], p.tableLevels[0], false))
 	}
 	return target
 }

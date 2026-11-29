@@ -17,20 +17,105 @@
 package logindex
 
 import (
+	"fmt"
 	"math/rand"
-	"os"
+	"sync"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
-func TestMergeControl(t *testing.T) {
-	tmc := &testMergeControl{}
-	mc := newMergeControl(threadCount, tmc.getTables, tmc.getMemFileTotal, tmc.getChainRange, tmc.deleteTable, tmc.mergeTable, tmc.requestBlockTable)
+var testParams = &Params{
+	tableLevels: []uint64{0x1, 0x10, 0x100, 0x1000},
 }
 
 type testMergeControl struct {
+	params                                         *Params
+	mc                                             *mergeControl
+	regTokenCh                                     chan chan struct{}
 	lock                                           sync.Mutex
 	headBlock, tailBlock, finalBlock, memFileTotal uint64
 	complete, partial                              tableSet
+	blockTableReqCh                                chan uint64
+	expectedBlockTables                            common.RangeSet[uint64]
+}
+
+func TestMergeControl(t *testing.T) {
+	threadCount := 4
+	tmc := &testMergeControl{
+		params:          testParams,
+		complete:        testParams.newTableSet(),
+		partial:         testParams.newTableSet(),
+		regTokenCh:      make(chan chan struct{}, threadCount+1),
+		blockTableReqCh: make(chan uint64, 8),
+		headBlock:       1000,
+		finalBlock:      900,
+	}
+	go tmc.tokenLoop()
+	defer close(tmc.regTokenCh)
+	go tmc.blockTableLoop()
+	defer close(tmc.blockTableReqCh)
+	tmc.mc = newMergeControl(testParams, threadCount, tmc.getTables, tmc.getMemFileTotal, tmc.getChainRange, tmc.deleteTable, tmc.mergeTable, tmc.requestBlockTable)
+	tmc.mc.testFinishedHook = make(chan struct{})
+	tmc.mc.start()
+	tmc.mc.trigger()
+	<-tmc.mc.testFinishedHook
+	tmc.lock.Lock()
+	defer tmc.lock.Unlock()
+	exp := tmc.mc.makeTargetSet(tmc.complete)
+	if !tmc.complete.equals(exp) {
+		t.Fatalf("Incorrect final table set (expected %v, got %v)", exp, tmc.complete)
+	}
+	if tmc.partial.count() != 0 {
+		t.Fatalf("Unexpected partial tables in final state: %v", tmc.partial)
+	}
+}
+
+func (tmc *testMergeControl) tokenLoop() {
+	var tokenCh []chan struct{}
+	for {
+		var (
+			readIndex int
+			readCh    chan struct{}
+		)
+		if len(tokenCh) > 0 {
+			readIndex = rand.Intn(len(tokenCh))
+			readCh = tokenCh[readIndex]
+		}
+		select {
+		case ch, ok := <-tmc.regTokenCh:
+			if !ok {
+				return
+			}
+			tokenCh = append(tokenCh, ch)
+		case _, ok := <-readCh:
+			if !ok {
+				tokenCh[readIndex] = tokenCh[len(tokenCh)-1]
+				tokenCh = tokenCh[:len(tokenCh)-1]
+			}
+		}
+	}
+}
+
+func (tmc *testMergeControl) blockTableLoop() {
+	tokenCh := make(chan struct{}, 1)
+	defer close(tokenCh)
+	tmc.regTokenCh <- tokenCh
+
+	for number := range tmc.blockTableReqCh {
+		tmc.lock.Lock()
+		t := common.SingleRangeSet[uint64](common.NewRange[uint64](number, 1))
+		tmc.partial[0] = tmc.partial[0].Union(t)
+		fmt.Println("t0", tmc.complete, tmc.partial)
+		tmc.lock.Unlock()
+		tokenCh <- struct{}{}
+		tmc.lock.Lock()
+		tmc.partial[0] = tmc.partial[0].Difference(t)
+		tmc.complete[0] = tmc.complete[0].Union(t)
+		fmt.Println("t1", tmc.complete, tmc.partial)
+		tmc.lock.Unlock()
+		tmc.mc.trigger()
+	}
 }
 
 func (tmc *testMergeControl) getTables() (tableSet, tableSet, bool) {
@@ -67,12 +152,13 @@ func (tmc *testMergeControl) deleteTable(id tableID) error {
 	default:
 		return errTableNotFound
 	}
+	fmt.Println("t4", tmc.complete, tmc.partial)
 	return nil
 }
 
 func (tmc *testMergeControl) mergeTable(id tableID, stop func() bool) error {
 	tmc.lock.Lock()
-	sourceIndices := shiftRangeLevel(common.NewRange[uint64](id.index, 1), ix.params.tableLevels[id.level], ix.params.tableLevels[id.level-1], false)
+	sourceIndices := shiftRangeLevel(common.NewRange[uint64](id.index, 1), tmc.params.tableLevels[id.level], tmc.params.tableLevels[id.level-1], false)
 	for index := range sourceIndices.Iter() {
 		if !tmc.complete[id.level-1].Includes(index) {
 			return errTableNotFound
@@ -80,8 +166,13 @@ func (tmc *testMergeControl) mergeTable(id tableID, stop func() bool) error {
 	}
 	t := common.SingleRangeSet[uint64](common.NewRange[uint64](id.index, 1))
 	tmc.partial[id.level] = tmc.partial[id.level].Union(t)
+	fmt.Println("t2", tmc.complete, tmc.partial)
 	tmc.lock.Unlock()
-	for rand.Intn(100) != 0 {
+	tokenCh := make(chan struct{}, 1)
+	defer close(tokenCh)
+	tmc.regTokenCh <- tokenCh
+	for rand.Int63n(int64(tmc.params.tableLevels[id.level])) != 0 {
+		tokenCh <- struct{}{}
 		if stop() {
 			return nil
 		}
@@ -89,6 +180,7 @@ func (tmc *testMergeControl) mergeTable(id tableID, stop func() bool) error {
 	tmc.lock.Lock()
 	tmc.partial[id.level] = tmc.partial[id.level].Difference(t)
 	tmc.complete[id.level] = tmc.complete[id.level].Union(t)
+	fmt.Println("t3", tmc.complete, tmc.partial)
 	tmc.lock.Unlock()
 	return nil
 }
@@ -97,9 +189,12 @@ func (tmc *testMergeControl) requestBlockTable(blockNumber uint64) (common.Range
 	tmc.lock.Lock()
 	defer tmc.lock.Unlock()
 
-	sent := tmc.expectedBlockTables.Count() < 10
-	if sent {
-		tmc.expectedBlockTables = tmc.expectedBlockTables.Union(common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumberid.index, 1)))
+	var sent bool
+	select {
+	case tmc.blockTableReqCh <- blockNumber:
+		sent = true
+		tmc.expectedBlockTables = tmc.expectedBlockTables.Union(common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1)))
+	default:
 	}
 	return tmc.expectedBlockTables, sent
 }
