@@ -296,7 +296,7 @@ func (ts *testScheduler) run() {
 		}
 		ts.lock.Lock()
 		var bestMp *matcherProcess
-		bestPri := 1000000
+		bestPri := 1000001
 		for mp, pri := range ts.processes {
 			if pri < bestPri {
 				bestMp, bestPri = mp, pri
