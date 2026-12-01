@@ -158,8 +158,7 @@ func (ix *Indexer) requestInitBlock() {
 }
 
 type cachedBlockData struct {
-	header         *types.Header
-	body           *types.Body
+	block          *types.Block
 	receipts       types.Receipts
 	canonicalUntil uint64
 }
@@ -293,7 +292,7 @@ func (ix *Indexer) requestBlockTable(blockNumber uint64) (common.RangeSet[uint64
 	return ix.expectedBlockTables, sent // never modified, can return without copying
 }
 
-func (ix *Indexer) AddBlockData(header *types.Header, body *types.Body, receipts types.Receipts) {
+func (ix *Indexer) AddBlockData(block *types.Block, receipts types.Receipts) {
 	abStatCount++
 	abStatSet(&abStatWaitLock)
 	defer abStatSet(nil)
@@ -306,10 +305,10 @@ func (ix *Indexer) AddBlockData(header *types.Header, body *types.Body, receipts
 		return
 	}
 	ix.mergeControl.suspend(false)
-	blockNumber := header.Number.Uint64()
+	blockNumber := block.NumberU64()
 	if ix.requestedInitBlock == blockNumber {
 		ix.requestedInitBlock = math.MaxUint64
-		if ix.storage.deliverInitBlockHash(blockNumber, header.Hash()) {
+		if ix.storage.deliverInitBlockHash(blockNumber, block.Hash()) {
 			ix.storageInitialized = true
 			ix.mergeControl.start()
 		} else {
@@ -318,8 +317,8 @@ func (ix *Indexer) AddBlockData(header *types.Header, body *types.Body, receipts
 	}
 	if blockNumber >= ix.headBlock {
 		ix.headBlock = blockNumber
-		ix.headBlockHash = header.Hash()
-		ix.recentHeads.Add(header.Hash(), &cachedBlockData{header: header, body: body, receipts: receipts, canonicalUntil: blockNumber})
+		ix.headBlockHash = block.Hash()
+		ix.recentHeads.Add(ix.headBlockHash, &cachedBlockData{block: block, receipts: receipts, canonicalUntil: blockNumber})
 	}
 	if ix.discardDeliveredBlocks() {
 		return
@@ -339,10 +338,10 @@ func (ix *Indexer) AddBlockData(header *types.Header, body *types.Body, receipts
 		expectedBlockTables = slices.Clone(ix.expectedBlockTables)
 	}
 	ix.lock.Unlock()
-	if err := ix.makeBlockTable(header, body, receipts); err == nil {
+	if err := ix.makeBlockTable(block, receipts); err == nil {
 		ix.mergeControl.trigger()
 	} else {
-		log.Error("Failed to add block data to log index", "number", header.Number.Uint64(), "error", err)
+		log.Error("Failed to add block data to log index", "number", block.NumberU64(), "error", err)
 	}
 	ix.lock.Lock()
 	ix.expectedBlockTables = ix.expectedBlockTables.Difference(common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1)))
@@ -371,8 +370,8 @@ func (ix *Indexer) discardDeliveredBlocks() bool {
 	return ix.files.getMemFileTotal() > memFileDiscardThreshold || complete.count()+partial.count() > tableCountDiscardThreshold
 }
 
-func (ix *Indexer) makeBlockTable(header *types.Header, body *types.Body, receipts types.Receipts) error {
-	blockNumber := header.Number.Uint64()
+func (ix *Indexer) makeBlockTable(block *types.Block, receipts types.Receipts) error {
+	blockNumber := block.NumberU64()
 	//fmt.Println("*** PBT", blockNumber)
 	id := tableID{level: 0, index: blockNumber}
 	complete, partial, initPhase := ix.storage.tables()
@@ -388,7 +387,7 @@ func (ix *Indexer) makeBlockTable(header *types.Header, body *types.Body, receip
 		return nil
 	}
 	abStatSet(&abStatGetEntries)
-	entries := getBlockEntries(blockNumber, header.ParentHash, body.Transactions, receipts)
+	entries := getBlockEntries(blockNumber, block.ParentHash(), block.Transactions(), receipts)
 	abStatSet(&abStatSortEntries)
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Compare(&entries[j]) < 0
@@ -409,8 +408,8 @@ func (ix *Indexer) makeBlockTable(header *types.Header, body *types.Body, receip
 	tw.setMeta(TableMeta{
 		LastBlockNumber: blockNumber,
 		BlockCount:      1,
-		LastBlockHash:   header.Hash(),
-		ParentHash:      header.ParentHash,
+		LastBlockHash:   block.Hash(),
+		ParentHash:      block.ParentHash(),
 	})
 	abStatSet(&abStatFinalize)
 	for {

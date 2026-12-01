@@ -46,7 +46,7 @@ type Indexer interface {
 	// Note that the indexer should never block even if it is busy processing.
 	// It is allowed to re-request the delivered blocks later if the indexer could
 	// not process them when first delivered.
-	AddBlockData(header *types.Header, body *types.Body, receipts types.Receipts)
+	AddBlockData(block *types.Block, receipts types.Receipts)
 	// Revert rewinds the index to the given head block. Subsequent AddBlockData
 	// calls will deliver blocks starting from this point.
 	Revert(header *types.Header)
@@ -84,7 +84,7 @@ type indexServers struct {
 	rawReceiptsCache *lru.Cache[common.Hash, []*types.Receipt]
 
 	lastHead                  *types.Header
-	lastHeadBody              *types.Body
+	lastHeadBlock             *types.Block
 	lastHeadReceipts          types.Receipts
 	finalBlock, historyCutoff uint64
 
@@ -100,7 +100,7 @@ func (f *indexServers) init(chain *BlockChain) {
 	f.chain = chain
 	f.lastHead = chain.CurrentBlock()
 	if f.lastHead != nil {
-		f.lastHeadBody = chain.GetBody(f.lastHead.Hash())
+		f.lastHeadBlock = chain.GetBlock(f.lastHead.Hash(), f.lastHead.Number.Uint64())
 		f.lastHeadReceipts = chain.GetRawReceipts(f.lastHead.Hash(), f.lastHead.Number.Uint64())
 	}
 	f.closeCh = make(chan struct{})
@@ -146,8 +146,8 @@ func (f *indexServers) register(indexer Indexer, name string) {
 	indexer.Register(server.requestBlock)
 	indexer.SetHistoryCutoff(f.historyCutoff)
 	indexer.SetFinalized(f.finalBlock)
-	if f.lastHead != nil && f.lastHeadBody != nil && f.lastHeadReceipts != nil {
-		server.sendHeadBlockData(f.lastHead, f.lastHeadBody, f.lastHeadReceipts)
+	if f.lastHeadBlock != nil && f.lastHeadReceipts != nil {
+		server.sendHeadBlockData(f.lastHeadBlock, f.lastHeadReceipts)
 	}
 	go server.historicReadLoop()
 	go server.historicDeliverLoop()
@@ -177,9 +177,9 @@ func (f *indexServers) broadcast(block *types.Block) {
 		}
 		f.rawReceiptsCache.Add(blockHash, blockReceipts)
 	}
-	f.lastHead, f.lastHeadBody, f.lastHeadReceipts = block.Header(), block.Body(), blockReceipts
+	f.lastHead, f.lastHeadBlock, f.lastHeadReceipts = block.Header(), block, blockReceipts
 	for _, server := range f.servers {
-		server.sendHeadBlockData(block.Header(), block.Body(), blockReceipts)
+		server.sendHeadBlockData(block, blockReceipts)
 	}
 }
 
@@ -280,26 +280,25 @@ type blockData struct {
 	blockNumber uint64
 	valid       bool
 	revertCount uint64
-	header      *types.Header
-	body        *types.Body
+	block       *types.Block
 	receipts    types.Receipts
 }
 
 // sendHeadBlockData immediately sends the latest head block data to the indexer
 // and updates the status of the historical block data serving mechanism
 // accordingly.
-func (s *indexServer) sendHeadBlockData(header *types.Header, body *types.Body, receipts types.Receipts) {
+func (s *indexServer) sendHeadBlockData(block *types.Block, receipts types.Receipts) {
 	s.indexerLock.Lock()
 	defer s.indexerLock.Unlock()
 
 	if s.stopped {
 		return
 	}
-	if header.Hash() == s.lastHead.Hash() {
+	if block.Hash() == s.lastHead.Hash() {
 		return
 	}
-	s.lastHead = header
-	s.indexer.AddBlockData(header, body, receipts)
+	s.lastHead = block.Header()
+	s.indexer.AddBlockData(block, receipts)
 }
 
 // revert immediately reverts the indexer to the given block and updates the
@@ -412,16 +411,15 @@ func (s *indexServer) historicReadLoop() {
 
 func (s *indexServer) readBlockData(blockNumber, revertCount uint64) (bd blockData) {
 	bd.blockNumber, bd.revertCount = blockNumber, revertCount
-	if bd.header = s.parent.chain.GetHeaderByNumber(blockNumber); bd.header != nil {
-		blockHash := bd.header.Hash()
-		bd.body = s.parent.chain.GetBody(blockHash)
+	if bd.block = s.parent.chain.GetBlockByNumber(blockNumber); bd.block != nil {
+		blockHash := bd.block.Hash()
 		bd.receipts, _ = s.parent.rawReceiptsCache.Get(blockHash)
 		if bd.receipts == nil {
 			// Note: we do not cache historical receipts because the indexer
 			// typically requests them once
 			bd.receipts = s.parent.chain.GetRawReceipts(blockHash, bd.blockNumber)
 		}
-		bd.valid = bd.body != nil && bd.receipts != nil
+		bd.valid = bd.receipts != nil
 	}
 	return
 }
@@ -503,7 +501,7 @@ func (s *indexServer) deliverBlockData(bd blockData) {
 		if s.stats != nil {
 			s.stats.indexerProcessing.set(mclock.Now(), true)
 		}
-		s.indexer.AddBlockData(bd.header, bd.body, bd.receipts)
+		s.indexer.AddBlockData(bd.block, bd.receipts)
 		if s.stats != nil {
 			s.stats.indexerProcessing.set(mclock.Now(), false)
 		}
@@ -512,12 +510,10 @@ func (s *indexServer) deliverBlockData(bd blockData) {
 		// avoid spinning forever on the same error.
 		if time.Since(s.lastHistoryErrorLog) >= time.Second*10 {
 			s.lastHistoryErrorLog = time.Now()
-			if bd.header == nil {
-				log.Error("Historical header is missing", "number", bd.blockNumber)
-			} else if bd.body == nil {
-				log.Error("Historical block body is missing", "number", bd.blockNumber, "hash", bd.header.Hash())
+			if bd.block == nil {
+				log.Error("Historical block is missing", "number", bd.blockNumber, "hash", bd.block.Hash())
 			} else if bd.receipts == nil {
-				log.Error("Historical receipts are missing", "number", bd.blockNumber, "hash", bd.header.Hash())
+				log.Error("Historical receipts are missing", "number", bd.blockNumber, "hash", bd.block.Hash())
 			}
 		}
 		s.missingBlockCutoff = max(s.missingBlockCutoff, bd.blockNumber+1)
