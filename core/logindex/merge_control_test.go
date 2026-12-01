@@ -55,7 +55,7 @@ func TestMergeControl(t *testing.T) {
 	defer close(tmc.regTokenCh)
 	go tmc.blockTableLoop()
 	defer close(tmc.blockTableReqCh)
-	tmc.mc = newMergeControl(testParams, threadCount, tmc.getTables, tmc.getMemFileTotal, tmc.getChainRange, tmc.deleteTable, tmc.mergeTable, tmc.requestBlockTable)
+	//tmc.mc = newMergeControl(testParams, threadCount, tmc.getTables, tmc.getMemFileTotal, tmc.getChainRange, tmc.createTable, tmc.deleteTable, tmc.mergeTable, tmc.requestBlockTable)
 	tmc.mc.testFinishedHook = make(chan struct{})
 	tmc.mc.start()
 	tmc.mc.trigger()

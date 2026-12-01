@@ -30,17 +30,10 @@ import (
 )
 
 func TestIndexServer(t *testing.T) {
-	testIndexServer(t, false, false)
-	testIndexServer(t, false, true)
-	testIndexServer(t, true, false)
-	testIndexServer(t, true, true)
-}
-
-func testIndexServer(t *testing.T, needBodies, needReceipts bool) {
 	ti := &testIndexer{
-		t:        t,
-		eventCh:  make(chan testIndexerEvent),
-		statusCh: make(chan testIndexerStatus),
+		t:            t,
+		eventCh:      make(chan testIndexerEvent),
+		bdReceivedCh: make(chan struct{}),
 	}
 	var blockchain *BlockChain
 	doneCh := make(chan struct{})
@@ -72,6 +65,12 @@ func testIndexServer(t *testing.T, needBodies, needReceipts bool) {
 			t.Fatalf("Expected index server suspend but suspended state not reached")
 		}
 	}
+	var nextReqBlock uint64
+	reqBlocksUntil := func(lastReqBlock uint64) {
+		for nextReqBlock <= lastReqBlock && ti.requestBlock(nextReqBlock) {
+			nextReqBlock++
+		}
+	}
 
 	gspec := &Genesis{
 		Config:  params.TestChainConfig,
@@ -84,21 +83,21 @@ func testIndexServer(t *testing.T, needBodies, needReceipts bool) {
 	chain = append(chain, blocks...)
 
 	run(func() {
-		blockchain.RegisterIndexer(ti, "", needBodies, needReceipts)
+		blockchain.RegisterIndexer(ti, "")
 		blockchain.indexServers.servers[0].testSuspendHookCh = testSuspendHookCh
 	})
 	ti.expEvent(testIndexerEvent{ev: "SetHistoryCutoff", blockNumber: 0})
 	ti.expEvent(testIndexerEvent{ev: "SetFinalized", blockNumber: 0})
-	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 0, blockHash: chain[0].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
-	ti.status(testIndexerStatus{ready: true})
+	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 0, blockHash: chain[0].Hash()})
+	ti.blockDataReceived()
 	expDone()
 
 	insert(chain[1:101])
 	waitSuspend()
 	ti.expEvent(testIndexerEvent{ev: "Suspended"})
 	for i := uint64(1); i <= 100; i++ {
-		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
-		ti.status(testIndexerStatus{ready: true})
+		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash()})
+		ti.blockDataReceived()
 	}
 	expDone()
 
@@ -108,36 +107,40 @@ func testIndexServer(t *testing.T, needBodies, needReceipts bool) {
 
 	blockchain, _ = NewBlockChain(db, gspec, ethash.NewFaker(), DefaultConfig())
 	run(func() {
-		blockchain.RegisterIndexer(ti, "", needBodies, needReceipts)
+		blockchain.RegisterIndexer(ti, "")
 		blockchain.indexServers.servers[0].testSuspendHookCh = testSuspendHookCh
 	})
 	ti.expEvent(testIndexerEvent{ev: "SetHistoryCutoff", blockNumber: 0})
 	ti.expEvent(testIndexerEvent{ev: "SetFinalized", blockNumber: 0})
-	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 100, blockHash: chain[100].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
-	ti.status(testIndexerStatus{ready: true, needBlocks: common.NewRange[uint64](0, 100)})
+	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 100, blockHash: chain[100].Hash()})
+	ti.blockDataReceived()
 	expDone()
 	// request entire chain as historical range, add a new block in the middle and check suspend mechanism
+	reqBlocksUntil(100)
 	for i := uint64(0); i <= 49; i++ {
-		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
-		ti.status(testIndexerStatus{ready: true, needBlocks: common.NewRange[uint64](i+1, 99-i)})
+		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash()})
+		ti.blockDataReceived()
+		reqBlocksUntil(100)
 	}
-	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 50, blockHash: chain[50].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
+	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 50, blockHash: chain[50].Hash()})
 	insert(chain[101:102])
 	waitSuspend()
-	ti.status(testIndexerStatus{ready: true, needBlocks: common.NewRange[uint64](51, 49)})
+	ti.blockDataReceived()
 	ti.expEvent(testIndexerEvent{ev: "Suspended"})
-	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 101, blockHash: chain[101].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
-	ti.status(testIndexerStatus{ready: true, needBlocks: common.NewRange[uint64](51, 50)})
+	ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: 101, blockHash: chain[101].Hash()})
+	ti.blockDataReceived()
 	expDone()
 	for i := uint64(51); i <= 100; i++ {
-		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
-		ti.status(testIndexerStatus{ready: true, needBlocks: common.NewRange[uint64](i+1, 100-i)})
+		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash()})
+		ti.blockDataReceived()
+		reqBlocksUntil(100)
 	}
-
 	run(func() {
 		blockchain.SetHead(80)
 	})
-	ti.expEvent(testIndexerEvent{ev: "Revert", blockNumber: 80})
+	for i := uint64(100); i >= 80; i-- {
+		ti.expEvent(testIndexerEvent{ev: "Revert", blockNumber: i})
+	}
 	expDone()
 	chain = chain[:81]
 	blocks, _ = GenerateChain(gspec.Config, chain[80], ethash.NewFaker(), db, 45, func(i int, gen *BlockGen) {})
@@ -146,8 +149,8 @@ func testIndexServer(t *testing.T, needBodies, needReceipts bool) {
 	waitSuspend()
 	ti.expEvent(testIndexerEvent{ev: "Suspended"})
 	for i := uint64(81); i <= 120; i++ {
-		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash(), hasBody: needBodies, hasReceipts: needReceipts})
-		ti.status(testIndexerStatus{ready: true})
+		ti.expEvent(testIndexerEvent{ev: "AddBlockData", blockNumber: i, blockHash: chain[i].Hash()})
+		ti.blockDataReceived()
 	}
 	expDone()
 
@@ -157,21 +160,16 @@ func testIndexServer(t *testing.T, needBodies, needReceipts bool) {
 }
 
 type testIndexer struct {
-	t        *testing.T
-	eventCh  chan testIndexerEvent
-	statusCh chan testIndexerStatus
+	t            *testing.T
+	requestBlock func(uint64) bool
+	eventCh      chan testIndexerEvent
+	bdReceivedCh chan struct{}
 }
 
 type testIndexerEvent struct {
-	ev                   string
-	blockNumber          uint64
-	blockHash            common.Hash
-	hasBody, hasReceipts bool
-}
-
-type testIndexerStatus struct {
-	ready      bool
-	needBlocks common.Range[uint64]
+	ev          string
+	blockNumber uint64
+	blockHash   common.Hash
 }
 
 func (ti *testIndexer) expEvent(exp testIndexerEvent) {
@@ -185,24 +183,21 @@ func (ti *testIndexer) expEvent(exp testIndexerEvent) {
 	}
 }
 
-func (ti *testIndexer) status(status testIndexerStatus) {
-	ti.statusCh <- status
+func (ti *testIndexer) blockDataReceived() {
+	ti.bdReceivedCh <- struct{}{}
 }
 
-func (ti *testIndexer) AddBlockData(header *types.Header, body *types.Body, receipts types.Receipts) (ready bool, needBlocks common.Range[uint64]) {
-	ti.eventCh <- testIndexerEvent{ev: "AddBlockData", blockNumber: header.Number.Uint64(), blockHash: header.Hash(), hasBody: body != nil, hasReceipts: receipts != nil}
-	status := <-ti.statusCh
-	return status.ready, status.needBlocks
+func (ti *testIndexer) Register(requestBlock func(uint64) bool) {
+	ti.requestBlock = requestBlock
+}
+
+func (ti *testIndexer) AddBlockData(block *types.Block, receipts types.Receipts) {
+	ti.eventCh <- testIndexerEvent{ev: "AddBlockData", blockNumber: block.NumberU64(), blockHash: block.Hash()}
+	<-ti.bdReceivedCh
 }
 
 func (ti *testIndexer) Revert(header *types.Header) {
 	ti.eventCh <- testIndexerEvent{ev: "Revert", blockNumber: header.Number.Uint64()}
-}
-
-func (ti *testIndexer) Status() (ready bool, needBlocks common.Range[uint64]) {
-	ti.eventCh <- testIndexerEvent{ev: "Status"}
-	status := <-ti.statusCh
-	return status.ready, status.needBlocks
 }
 
 func (ti *testIndexer) SetHistoryCutoff(blockNumber uint64) {

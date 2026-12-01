@@ -18,6 +18,7 @@
 package core
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -130,10 +131,9 @@ func (f *indexServers) register(indexer Indexer, name string) {
 		revertCountCh:    make(chan uint64, 1),
 		deliveredCountCh: make(chan uint64, 1),
 		readSuspendCh:    make(chan bool, 1),
-		deliverSuspendCh: make(chan bool, 1),
+		deliverSuspendCh: make(chan chan struct{}, 1),
 		blockRequestCh:   make(chan uint64, queueCapacity),
 		blockDataCh:      make(chan blockData, queueCapacity),
-		suspended:        true,
 	}
 	f.closeWg.Add(2)
 	if enableIndexStats {
@@ -256,9 +256,8 @@ type indexServer struct {
 	deliveredCountCh chan uint64    // historicDeliverLoop -> historicReadLoop (cap=1)
 	blockDataCh      chan blockData // historicReadLoop -> historicDeliverLoop => Indexer (cap=queueCapacity)
 
-	readSuspendCh    chan bool // Indexer => callback -> historicReadLoop (cap=1)
-	deliverSuspendCh chan bool // Indexer => callback -> historicDeliverLoop (cap=1)
-	suspendLock      sync.Mutex
+	readSuspendCh    chan bool          // Indexer => callback -> historicReadLoop (cap=1)
+	deliverSuspendCh chan chan struct{} // Indexer => callback -> historicDeliverLoop (cap=1)
 	suspended        bool
 
 	testSuspendHookCh       chan struct{} // initialized by test (cap=1)
@@ -330,27 +329,6 @@ func (s *indexServer) requestBlock(blockNumber uint64) bool {
 	default:
 		return false
 	}
-}
-
-func (s *indexServer) suspend(suspend bool) {
-	s.suspendLock.Lock()
-	defer s.suspendLock.Unlock()
-
-	if s.suspended == suspend {
-		return
-	}
-	s.suspended = suspend
-	select {
-	case <-s.deliverSuspendCh:
-	default:
-	}
-	s.deliverSuspendCh <- suspend
-
-	select {
-	case <-s.readSuspendCh:
-	default:
-	}
-	s.readSuspendCh <- suspend
 }
 
 func (s *indexServer) historicReadLoop() {
@@ -440,18 +418,19 @@ func (s *indexServer) historicDeliverLoop() {
 			select {
 			case <-s.parent.closeCh:
 				return
-			case suspended = <-s.deliverSuspendCh:
+			case <-s.deliverSuspendCh:
+				fmt.Println("hdl resume")
+				suspended = false
 			}
 		case false:
 			select {
 			case <-s.parent.closeCh:
 				return
-			case suspended = <-s.deliverSuspendCh:
-				if suspended {
-					s.indexerLock.Lock()
-					s.indexer.Suspend()
-					s.indexerLock.Unlock()
-				}
+			case ch := <-s.deliverSuspendCh:
+				fmt.Println("hdl suspend 1")
+				close(ch)
+				fmt.Println("hdl suspend 2")
+				suspended = true
 			case bd := <-s.blockDataCh:
 				s.deliverBlockData(bd)
 			}
@@ -523,13 +502,37 @@ func (s *indexServer) deliverBlockData(bd blockData) {
 
 // setBlockProcessing suspends serving historical blocks requested by the indexer
 // while a chain segment is being processed and added to the chain.
-func (s *indexServer) setBlockProcessing(processing bool) {
-	s.suspend(processing)
-	if processing && s.testSuspendHookCh != nil {
-		select {
-		case s.testSuspendHookCh <- struct{}{}:
-		default:
+func (s *indexServer) setBlockProcessing(suspend bool) {
+	if s.suspended == suspend {
+		return
+	}
+	fmt.Println("setBlockProcessing", suspend)
+	s.suspended = suspend
+	// suspend read loop asynchronously
+	select {
+	case <-s.readSuspendCh:
+	default:
+	}
+	s.readSuspendCh <- suspend
+	// block until delivery loop is suspended (Suspend needs indexerLock anyway)
+	if suspend {
+		ch := make(chan struct{})
+		fmt.Println(" suspend 1")
+		s.deliverSuspendCh <- ch
+		if s.testSuspendHookCh != nil {
+			select {
+			case s.testSuspendHookCh <- struct{}{}:
+			default:
+			}
 		}
+		fmt.Println(" suspend 2")
+		<-ch
+		fmt.Println(" suspend 3")
+		s.indexerLock.Lock()
+		s.indexer.Suspend()
+		s.indexerLock.Unlock()
+	} else {
+		s.deliverSuspendCh <- nil
 	}
 }
 
