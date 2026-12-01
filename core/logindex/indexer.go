@@ -36,6 +36,7 @@ const (
 	headCacheSize              = 4
 	blockRequestLevels         = 2 // priority levels where block requests are processed
 	maxMergeThreads            = 4 //TODO config
+	maxExpectedBlocks          = 8 // >= core.queueCapacity
 	mergeEntryPrefetch         = 20000
 	memFileLowThreshold        = 10000000 //TODO config
 	memFileHighThreshold       = 15000000 //TODO config
@@ -79,13 +80,14 @@ type Indexer struct {
 	config       Config
 	requestBlock func(uint64) bool
 
-	files                              *tableFiles
-	storage                            *tableStorage
-	expectedBlockTables                common.RangeSet[uint64]
-	headBlock, finalBlock, cutoffBlock uint64
-	headBlockHash                      common.Hash
-	queuedBlockRequests                []uint64
-	requestedInitBlock                 uint64
+	files                                  *tableFiles
+	storage                                *tableStorage
+	expectedBlockTables, receivedBlockData common.RangeSet[uint64]
+	blockData                              map[uint64]*cachedBlockData
+	headBlock, finalBlock, cutoffBlock     uint64
+	headBlockHash                          common.Hash
+	queuedBlockRequests                    []uint64
+	requestedInitBlock                     uint64
 
 	recentHeads *lru.Cache[common.Hash, *cachedBlockData]
 
@@ -112,6 +114,7 @@ func NewIndexer(params *Params, config Config, path string) *Indexer {
 		storage:            storage,
 		recentHeads:        lru.NewCache[common.Hash, *cachedBlockData](headCacheSize),
 		requestedInitBlock: math.MaxUint64,
+		blockData:          make(map[uint64]*cachedBlockData),
 	}
 	ix.mergeControl = newMergeControl(
 		params,
@@ -119,6 +122,7 @@ func NewIndexer(params *Params, config Config, path string) *Indexer {
 		storage.tables,
 		ix.files.getMemFileTotal,
 		ix.getChainRange,
+		ix.createBlockTable,
 		storage.deleteTable,
 		ix.mergeTable,
 		ix.requestBlockTable,
@@ -284,12 +288,29 @@ func (ix *Indexer) requestBlockTable(blockNumber uint64) (common.RangeSet[uint64
 	ix.lock.Lock()
 	defer ix.lock.Unlock()
 
-	sent := ix.requestBlock != nil && ix.requestBlock(blockNumber)
+	sent := ix.expectedBlockTables.Count() < maxExpectedBlocks && ix.requestBlock != nil && ix.requestBlock(blockNumber)
 	if sent {
 		ix.expectedBlockTables = ix.expectedBlockTables.Union(common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1)))
 	}
 	//fmt.Println("+++ requestBlockTable", blockNumber, sent, ix.expectedBlockTables)
 	return ix.expectedBlockTables, sent // never modified, can return without copying
+}
+
+func (ix *Indexer) createBlockTable(blockNumber uint64) error {
+	ix.lock.Lock()
+	bd := ix.blockData[blockNumber]
+	ix.lock.Unlock()
+	if bd == nil {
+		return errors.New("block data not found in received set")
+	}
+	err := ix.makeBlockTable(bd.block, bd.receipts)
+	ix.lock.Lock()
+	delete(ix.blockData, blockNumber)
+	blockRs := common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1))
+	ix.expectedBlockTables = ix.expectedBlockTables.Difference(blockRs)
+	ix.receivedBlockData = ix.receivedBlockData.Difference(blockRs)
+	ix.lock.Unlock()
+	return err
 }
 
 func (ix *Indexer) AddBlockData(block *types.Block, receipts types.Receipts) {
@@ -315,17 +336,19 @@ func (ix *Indexer) AddBlockData(block *types.Block, receipts types.Receipts) {
 			ix.requestInitBlock()
 		}
 	}
+	cachedBd := &cachedBlockData{block: block, receipts: receipts, canonicalUntil: blockNumber}
 	if blockNumber >= ix.headBlock {
 		ix.headBlock = blockNumber
 		ix.headBlockHash = block.Hash()
-		ix.recentHeads.Add(ix.headBlockHash, &cachedBlockData{block: block, receipts: receipts, canonicalUntil: blockNumber})
+		ix.recentHeads.Add(ix.headBlockHash, cachedBd)
 	}
 	if ix.discardDeliveredBlocks() {
 		return
 	}
 	expected := ix.expectedBlockTables.Includes(blockNumber)
-	if blockNumber >= ix.headBlock && !expected {
-		ix.expectedBlockTables = ix.expectedBlockTables.Union(common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1)))
+	blockRs := common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1))
+	if blockNumber == ix.headBlock && !expected {
+		ix.expectedBlockTables = ix.expectedBlockTables.Union(blockRs)
 		expected = true
 	}
 	//fmt.Println("AddBlockData", blockNumber, "head", ix.headBlock, "expected", expected, "ebt", ix.expectedBlockTables)
@@ -333,18 +356,14 @@ func (ix *Indexer) AddBlockData(block *types.Block, receipts types.Receipts) {
 		//fmt.Println(" unexpected", blockNumber, "required", ix.requiredBlockTables)
 		return
 	}
-	var expectedBlockTables common.RangeSet[uint64]
+	ix.blockData[blockNumber] = cachedBd
+	ix.receivedBlockData = ix.receivedBlockData.Union(blockRs)
+	ix.mergeControl.deliveredBlockData(blockNumber) // guaranteed non-blocking
+	var expectedBlockTables, receivedBlockData common.RangeSet[uint64]
 	if abStatCount%1000 == 0 {
 		expectedBlockTables = slices.Clone(ix.expectedBlockTables)
+		receivedBlockData = slices.Clone(ix.receivedBlockData)
 	}
-	ix.lock.Unlock()
-	if err := ix.makeBlockTable(block, receipts); err == nil {
-		ix.mergeControl.trigger()
-	} else {
-		log.Error("Failed to add block data to log index", "number", block.NumberU64(), "error", err)
-	}
-	ix.lock.Lock()
-	ix.expectedBlockTables = ix.expectedBlockTables.Difference(common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1)))
 	//fmt.Println(" done")
 	if abStatCount%1000 == 0 {
 		completeSet, partialSet, _ := ix.storage.tables()
@@ -360,6 +379,7 @@ func (ix *Indexer) AddBlockData(block *types.Block, receipts types.Receipts) {
 		fmt.Println("+  complete:", completeSet)
 		fmt.Println("+  partial:", partialSet)
 		fmt.Println("+  expectedBlockTables:", expectedBlockTables.Count(), expectedBlockTables)
+		fmt.Println("+  receivedBlockData:", receivedBlockData.Count(), receivedBlockData)
 		fmt.Println("---------------------------------------")
 	}
 }

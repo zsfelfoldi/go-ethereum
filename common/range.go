@@ -125,6 +125,16 @@ func (r Range[T]) Iter() iter.Seq[T] {
 	}
 }
 
+func (r Range[T]) IterReverse() iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for i := r.afterLast; i > r.first; i-- {
+			if !yield(i - 1) {
+				break
+			}
+		}
+	}
+}
+
 type RangeSet[T uint32 | uint64] []Range[T]
 
 func (a RangeSet[T]) Includes(v T) bool {
@@ -225,6 +235,19 @@ func (r RangeSet[T]) Iter() iter.Seq[T] {
 	return func(yield func(T) bool) {
 		for _, rr := range r {
 			for i := range rr.Iter() {
+				if !yield(i) {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (r RangeSet[T]) IterReverse() iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for i := len(r) - 1; i >= 0; i-- {
+			rr := r[i]
+			for i := range rr.IterReverse() {
 				if !yield(i) {
 					break
 				}

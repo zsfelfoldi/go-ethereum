@@ -31,12 +31,15 @@ type mergeControl struct {
 	getTables         func() (tableSet, tableSet, bool)
 	getMemFileTotal   func() uint64
 	getChainRange     func() (uint64, uint64, uint64)
+	createTable       func(number uint64) error
 	deleteTable       func(id tableID) error
 	mergeTable        func(id tableID, stop func() bool) error
 	requestBlockTable func(blockNumber uint64) (common.RangeSet[uint64], bool)
 
 	suspended           bool
 	expectedBlockTables common.RangeSet[uint64]
+	rbdLock             sync.Mutex
+	receivedBlockData   common.RangeSet[uint64]
 	lowLevelThreadCount int
 	shutdownCh          chan struct{}
 	threads             []mergeThread
@@ -53,6 +56,7 @@ func newMergeControl(
 	getTables func() (tableSet, tableSet, bool),
 	getMemFileTotal func() uint64,
 	getChainRange func() (uint64, uint64, uint64),
+	createTable func(number uint64) error,
 	deleteTable func(id tableID) error,
 	mergeTable func(id tableID, stop func() bool) error,
 	requestBlockTable func(blockNumber uint64) (common.RangeSet[uint64], bool),
@@ -63,6 +67,7 @@ func newMergeControl(
 		getTables:         getTables,
 		getMemFileTotal:   getMemFileTotal,
 		getChainRange:     getChainRange,
+		createTable:       createTable,
 		deleteTable:       deleteTable,
 		mergeTable:        mergeTable,
 		requestBlockTable: requestBlockTable,
@@ -160,7 +165,10 @@ func (mc *mergeControl) update() {
 	mc.lowLevelThreadCount = min(max(mc.lowLevelThreadCount+1, t)-1, t)
 	// determine priority of available operations
 	targetSet := mc.makeTargetSet(completeSet)
-	tableOps, requiredBlockTables := mc.params.nextTableOperations(completeSet, partialSet, targetSet, mc.lowLevelThreadCount, mc.threadCount)
+	mc.rbdLock.Lock()
+	rbd := mc.receivedBlockData
+	mc.rbdLock.Unlock()
+	tableOps, requiredBlockTables := mc.params.nextTableOperations(completeSet, partialSet, targetSet, rbd, mc.lowLevelThreadCount, mc.threadCount)
 	if mc.testFinishedHook != nil && len(tableOps) == 0 && requiredBlockTables.Count() == 0 {
 		close(mc.testFinishedHook)
 		mc.testFinishedHook = nil
@@ -293,6 +301,16 @@ func (mc *mergeControl) threadLoop(threadIndex int) {
 				r := mc.params.blockRange(currentOp.id)
 				log.Error("Failed to delete index table", "start", r.First(), "count", r.Count(), "error", err)
 			}
+		case opCreate:
+			if currentOp.id.level != 0 {
+				panic("can only create single block table on level 0")
+			}
+			if err := mc.createTable(currentOp.id.index); err != nil {
+				log.Error("Failed to add block data to log index", "number", currentOp.id.index, "error", err)
+			}
+			mc.rbdLock.Lock()
+			mc.receivedBlockData = mc.receivedBlockData.Difference(common.SingleRangeSet[uint64](common.NewRange[uint64](currentOp.id.index, 1)))
+			mc.rbdLock.Unlock()
 		case opMerge:
 			err := mc.mergeTable(currentOp.id, func() bool {
 				for {
@@ -327,6 +345,13 @@ func (mc *mergeControl) threadLoop(threadIndex int) {
 		}
 		mc.stoppedTaskCh <- stoppedTask{threadIndex: threadIndex, op: currentOp}
 	}
+}
+
+func (mc *mergeControl) deliveredBlockData(blockNumber uint64) {
+	mc.rbdLock.Lock()
+	mc.receivedBlockData = mc.receivedBlockData.Union(common.SingleRangeSet[uint64](common.NewRange[uint64](blockNumber, 1)))
+	mc.rbdLock.Unlock()
+	mc.trigger()
 }
 
 type tableSet []common.RangeSet[uint64]
@@ -400,6 +425,7 @@ func (p *Params) rangeID(r common.Range[uint64]) (tableID, bool) {
 const (
 	opNone = iota
 	opMerge
+	opCreate
 	opDelete
 )
 
@@ -465,7 +491,7 @@ loop:
 	return true
 }
 
-func (p *Params) nextTableOperations(complete, partial, target tableSet, lowLevelMergeThreadCount, mergeThreadCount int) ([]tableOperation, common.RangeSet[uint64]) {
+func (p *Params) nextTableOperations(complete, partial, target tableSet, receivedBlockData common.RangeSet[uint64], lowLevelMergeThreadCount, mergeThreadCount int) ([]tableOperation, common.RangeSet[uint64]) {
 	var (
 		bestLowLevelOps, bestOps []tableOperation
 		required                 common.RangeSet[uint64]
@@ -508,6 +534,20 @@ func (p *Params) nextTableOperations(complete, partial, target tableSet, lowLeve
 				merge = merge.Difference(common.SingleRangeSet[uint64](common.NewRange[uint64](merge.Last(), 1)))
 			}
 			required = shiftRangeSetLevel(required /*.Difference(merge)*/, p.tableLevels[i], p.tableLevels[i-1], false)
+		}
+	}
+	for blockNumber := range receivedBlockData.IterReverse() {
+		op := tableOperation{
+			operation: opCreate,
+			id: tableID{
+				level: 0,
+				index: blockNumber,
+			},
+		}
+		add1 := p.addToOps(&bestLowLevelOps, op, lowLevelMergeThreadCount, true)
+		add2 := p.addToOps(&bestOps, op, mergeThreadCount, false)
+		if !add1 && !add2 {
+			break
 		}
 	}
 	//fmt.Println("nextTableOperations  best", bestOps, "bestLL", bestLowLevelOps, "required blocks", required)
