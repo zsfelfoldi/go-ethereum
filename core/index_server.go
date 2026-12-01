@@ -412,6 +412,7 @@ func (s *indexServer) historicDeliverLoop() {
 	}()
 
 	var suspended bool
+loop:
 	for {
 		switch suspended {
 		case true:
@@ -423,6 +424,19 @@ func (s *indexServer) historicDeliverLoop() {
 				suspended = false
 			}
 		case false:
+
+			select { // always prioritize suspend signal
+			case <-s.parent.closeCh:
+				return
+			case ch := <-s.deliverSuspendCh:
+				fmt.Println("hdl suspend 1")
+				close(ch)
+				fmt.Println("hdl suspend 2")
+				suspended = true
+				continue loop
+			default:
+			}
+
 			select {
 			case <-s.parent.closeCh:
 				return
