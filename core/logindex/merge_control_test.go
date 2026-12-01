@@ -60,9 +60,10 @@ func TestMergeControl(t *testing.T) {
 	tmc.mc.start()
 	tmc.mc.trigger()
 	<-tmc.mc.testFinishedHook
+	fmt.Println("*** finished")
+	exp := tmc.mc.makeTargetSet(tmc.complete)
 	tmc.lock.Lock()
 	defer tmc.lock.Unlock()
-	exp := tmc.mc.makeTargetSet(tmc.complete)
 	if !tmc.complete.equals(exp) {
 		t.Fatalf("Incorrect final table set (expected %v, got %v)", exp, tmc.complete)
 	}
@@ -88,27 +89,28 @@ func (tmc *testMergeControl) tokenLoop() {
 				return
 			}
 			tokenCh = append(tokenCh, ch)
+			fmt.Println("+++", len(tokenCh))
 		case _, ok := <-readCh:
 			if !ok {
 				tokenCh[readIndex] = tokenCh[len(tokenCh)-1]
 				tokenCh = tokenCh[:len(tokenCh)-1]
+				fmt.Println("---", len(tokenCh))
 			}
 		}
 	}
 }
 
 func (tmc *testMergeControl) blockTableLoop() {
-	tokenCh := make(chan struct{}, 1)
-	defer close(tokenCh)
-	tmc.regTokenCh <- tokenCh
-
 	for number := range tmc.blockTableReqCh {
 		tmc.lock.Lock()
 		t := common.SingleRangeSet[uint64](common.NewRange[uint64](number, 1))
 		tmc.partial[0] = tmc.partial[0].Union(t)
 		fmt.Println("t0", tmc.complete, tmc.partial)
 		tmc.lock.Unlock()
+		tokenCh := make(chan struct{}, 1)
+		tmc.regTokenCh <- tokenCh
 		tokenCh <- struct{}{}
+		close(tokenCh)
 		tmc.lock.Lock()
 		tmc.partial[0] = tmc.partial[0].Difference(t)
 		tmc.complete[0] = tmc.complete[0].Union(t)
